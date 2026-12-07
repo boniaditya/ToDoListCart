@@ -1229,6 +1229,26 @@ button:focus-visible {
   line-height: 1.2;
 }
 
+.product-shelf > .section-heading,
+.catalog-view-controls,
+.catalog-sort {
+  flex-wrap: wrap;
+}
+
+.catalog-view-controls,
+.catalog-sort {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.catalog-sort select {
+  max-width: 100%;
+  min-height: 36px;
+  padding: 4px 8px;
+  font: inherit;
+}
+
 .view-toggle {
   display: inline-flex;
   gap: 3px;
@@ -2714,6 +2734,27 @@ button:focus-visible {
 .detail-primary-actions .buy-now-button {
   width: 100%;
   min-height: 44px;
+}
+
+.detail-wishlist-button {
+  width: 100%;
+  min-height: 42px;
+  color: var(--red);
+}
+
+.detail-wishlist-button .wishlist-icon {
+  width: 20px;
+  height: 20px;
+}
+
+.detail-wishlist-button[aria-pressed="true"] {
+  border-color: #ee98a4;
+  background: #fff0f2;
+  color: #c62828;
+}
+
+.detail-wishlist-button[aria-pressed="true"] .wishlist-icon {
+  fill: currentColor;
 }
 
 .detail-search-spacer {
@@ -7858,6 +7899,8 @@ button:focus-visible {
 .backup-history-actions {
   display: flex;
   flex: 0 0 auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 6px;
 }
 
@@ -7866,6 +7909,17 @@ button:focus-visible {
   min-height: 30px;
   padding: 0 8px;
   font-size: 11px;
+}
+
+.backup-history-actions .backup-delete-button {
+  border-color: #efb0b0;
+  color: var(--red);
+}
+
+.backup-history-actions .backup-delete-button:hover,
+.backup-history-actions .backup-delete-button:focus-visible {
+  border-color: var(--red);
+  background: #fff0f0;
 }
 
 .icon-picker {

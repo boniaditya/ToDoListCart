@@ -156,9 +156,24 @@
         <section class="product-shelf" aria-labelledby="products-heading">
           <div class="section-heading">
             <h2 id="products-heading">Today's Deals</h2>
+            <div class="catalog-view-controls">
+            <label class="catalog-sort">
+              Sort by
+              <select id="catalog-sort">
+                <option value="default">Default</option>
+                <option value="price-asc">Total price: Low to high</option>
+                <option value="price-desc">Total price: High to low</option>
+                <option value="priority">Highest priority</option>
+                <option value="newest">Newest first</option>
+                <option value="oldest">Oldest first</option>
+                <option value="name">Name: A–Z</option>
+                <option value="stock">Most units in stock</option>
+              </select>
+            </label>
             <div class="view-toggle" role="group" aria-label="Product view">
               <button type="button" class="view-toggle-button active" data-view="card" aria-pressed="true">▦ <span>Cards</span></button>
               <button type="button" class="view-toggle-button" data-view="list" aria-pressed="false">☷ <span>List</span></button>
+            </div>
             </div>
           </div>
 

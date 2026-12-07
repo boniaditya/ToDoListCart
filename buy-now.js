@@ -152,11 +152,6 @@
       : "Optional — apply a coupon before confirming.";
   }
 
-  async function persistAndRender() {
-    state.data = await Store.saveData(state.data);
-    render();
-  }
-
   function applyCoupon(code) {
     const normalized = code.trim().toUpperCase();
 
@@ -209,15 +204,15 @@
         return;
       }
 
-      state.data.orders.unshift({
+      const orders = [{
         ...order,
         cartName: "Buy Now",
         subtotalAmount: summary.subtotal,
         discountAmount: summary.discount,
         couponCode: state.couponCode,
         totalAmount: summary.total
-      });
-      state.data.products = state.data.products.map((entry) => {
+      }, ...state.data.orders];
+      const products = state.data.products.map((entry) => {
         if (entry.id !== product.id) return entry;
         const completedUnits = Number(entry.completedUnits || 0) + 1;
         const nextProduct = {
@@ -243,7 +238,7 @@
         };
       });
 
-      await persistAndRender();
+      state.data = await Store.saveCartData({ ...state.data, orders, products }, state.data);
       window.location.href = Store.getExtensionUrl("order-history.html");
     } catch (error) {
       console.error(error);

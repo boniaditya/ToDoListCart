@@ -144,7 +144,7 @@
       iconName: ""
     }
   };
-  let settingsTabTimer = null;
+  let backupHistoryLoad;
 
   const elements = {
     brandName: document.querySelector(".brand-name"),
@@ -223,6 +223,8 @@
     iconSearchResults: document.querySelector("#icon-search-results"),
     resetSettings: document.querySelector("#reset-settings"),
     exportData: document.querySelector("#export-data"),
+    exportJson: document.querySelector("#export-json"),
+    importFolder: document.querySelector("#import-folder"),
     importData: document.querySelector("#import-data"),
     importDataFile: document.querySelector("#import-data-file"),
     backupExportProgress: document.querySelector("#backup-export-progress"),
@@ -242,19 +244,31 @@
   function setSettingsTab(tabName) {
     const validTabs = new Set(["general", "categories", "listing", "cart", "checkout", "popup", "backup"]);
     state.activeSettingsTab = validTabs.has(tabName) ? tabName : "general";
-    elements.settingsTabSkeleton.hidden = false;
     elements.settingsTabs.forEach((button) => {
       const selected = button.dataset.settingsTab === state.activeSettingsTab;
       button.setAttribute("aria-selected", String(selected));
       button.tabIndex = selected ? 0 : -1;
     });
-    window.clearTimeout(settingsTabTimer);
-    settingsTabTimer = window.setTimeout(() => {
-      elements.settingsPanels.forEach((panel) => {
-        panel.hidden = panel.dataset.settingsPanel !== state.activeSettingsTab;
+    elements.settingsPanels.forEach((panel) => {
+      panel.hidden = panel.dataset.settingsPanel !== state.activeSettingsTab;
+    });
+    elements.settingsTabSkeleton.hidden = true;
+    if (state.activeSettingsTab === "backup" && !backupHistoryLoad) {
+      const buttons = [elements.exportData, elements.exportJson, elements.importFolder, elements.importData];
+      buttons.forEach((button) => { button.disabled = true; });
+      elements.emptyBackupHistory.hidden = false;
+      elements.emptyBackupHistory.textContent = "Loading backup history…";
+      backupHistoryLoad = Store.loadBackupHistory().then((history) => {
+        state.backupHistory = history;
+        elements.emptyBackupHistory.textContent = "No backups have been recorded yet.";
+        renderBackupHistory();
+        buttons.forEach((button) => { button.disabled = false; });
+      }).catch((error) => {
+        console.error("Could not load backup history", error);
+        elements.emptyBackupHistory.textContent = "Could not load backup history. Reopen this tab to retry.";
+        backupHistoryLoad = null;
       });
-      elements.settingsTabSkeleton.hidden = true;
-    }, 180);
+    }
     const showSaveActions = ["general", "categories", "listing", "cart", "checkout"].includes(state.activeSettingsTab);
     elements.settingsSaveActions.forEach((element) => {
       element.hidden = !showSaveActions;
@@ -805,9 +819,15 @@
       format: "todo-list-cart-backup",
       version: 1,
       exportedAt: new Date(timestamp).toISOString(),
-      data: JSON.parse(JSON.stringify(data))
+      // Keep the current immutable data object by reference. Deep-cloning it via
+      // JSON created an additional hundreds-of-megabytes allocation for image-
+      // heavy backups before the actual download serialization even began.
+      data
     };
-    backup.metadata = getBackupMetadata(backup);
+    backup.metadata = {
+      size: 0,
+      counts: getBackupCounts(data)
+    };
     return backup;
   }
 
@@ -815,8 +835,13 @@
     return `todo-list-cart-backup-${new Date(timestamp).toISOString().slice(0, 10)}.json`;
   }
 
+  function isYandexBrowser() {
+    return /(?:YaBrowser|Yowser)\//i.test(navigator.userAgent);
+  }
+
   function triggerFallbackDownload(backup, fileName) {
-    const blob = new Blob([JSON.stringify(backup, null, 2)], { type: "application/json" });
+    const blob = new Blob([JSON.stringify(backup)], { type: "application/json" });
+    backup.metadata.size = blob.size;
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
 
@@ -825,7 +850,9 @@
     document.body.append(link);
     link.click();
     link.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 0);
+    // Some Chromium forks consume the object URL asynchronously. Revoking it
+    // immediately can invalidate the download while the browser is opening it.
+    window.setTimeout(() => URL.revokeObjectURL(url), 60000);
   }
 
   async function rememberBackupDownload(entryId, downloadItem) {
@@ -877,13 +904,17 @@
   }
 
   async function downloadBackup(backup, fileName, entryId = "") {
-    if (!chrome.downloads?.download) {
+    // Yandex Browser has crashed when its extension downloads API receives a
+    // page-owned blob URL. Its normal anchor download path handles the same
+    // file safely, so bypass the API there (and wherever the API is absent).
+    if (isYandexBrowser() || !globalThis.chrome?.downloads?.download) {
       triggerFallbackDownload(backup, fileName);
       showStatus(`Download started. Your browser will save ${fileName} in its configured Downloads location.`);
       return null;
     }
 
-    const blob = new Blob([JSON.stringify(backup, null, 2)], { type: "application/json" });
+    const blob = new Blob([JSON.stringify(backup)], { type: "application/json" });
+    backup.metadata.size = blob.size;
     const url = URL.createObjectURL(blob);
     try {
       const downloadId = await new Promise((resolve, reject) => {
@@ -908,23 +939,77 @@
     }
   }
 
-  async function recordBackupEvent(type, backup, sourceName) {
+  async function recordBackupEvent(type, backup, sourceName, options = {}) {
     const entry = {
       id: Store.createId("backup"),
       type,
       createdAt: Date.now(),
       sourceName,
-      backup,
-      metadata: getBackupMetadata(backup)
+      backup: options.keepSnapshot === false ? null : backup,
+      metadata: backup?.metadata || getBackupMetadata(backup),
+      downloadedFileOnly: options.keepSnapshot === false,
+      folderBackup: options.folderBackup === true,
+      downloadLocation: options.downloadLocation || ""
     };
-    state.backupHistory = await Store.saveBackupHistory([entry, ...state.backupHistory]);
+    const nextHistory = [entry, ...state.backupHistory];
+    if (entry.downloadedFileOnly) {
+      await Store.saveBackupFileHistory(nextHistory);
+      state.backupHistory = nextHistory;
+    } else {
+      state.backupHistory = await Store.saveBackupHistory(nextHistory);
+    }
     renderBackupHistory();
     return entry;
   }
 
+  async function showBackupInFolder(entry) {
+    const downloads = globalThis.chrome?.downloads;
+    if (!downloads?.show && !downloads?.showDefaultFolder) {
+      showStatus(entry.downloadLocation
+        ? `Backup location: ${entry.downloadLocation}`
+        : "Open your browser's Downloads folder to find this backup.");
+      return;
+    }
+
+    let downloadId = Number.isInteger(entry.downloadId) ? entry.downloadId : null;
+    if (downloadId !== null && downloads.search) {
+      const item = await findCompletedDownload(downloadId);
+      if (!item) downloadId = null;
+    }
+
+    if (downloadId !== null && downloads.show) {
+      downloads.show(downloadId);
+      showStatus("Opened the folder containing the downloaded backup.");
+      return;
+    }
+
+    downloads.showDefaultFolder?.();
+    showStatus("Opened your browser's default Downloads folder.");
+  }
+
+  async function deleteBackup(entryId) {
+    const entry = state.backupHistory.find((record) => record.id === entryId);
+    if (!entry) return;
+
+    const confirmed = window.confirm(
+      "Delete this backup from local history? Any JSON file already downloaded to your computer will not be deleted."
+    );
+    if (!confirmed) return;
+
+    const nextHistory = state.backupHistory.filter((record) => record.id !== entryId);
+    if (entry.downloadedFileOnly) {
+      await Store.saveBackupFileHistory(nextHistory);
+      state.backupHistory = nextHistory;
+    } else {
+      state.backupHistory = await Store.saveBackupHistory(nextHistory);
+    }
+    renderBackupHistory();
+    showStatus("Backup removed from local history.");
+  }
+
   function renderBackupHistory() {
     elements.backupHistoryList.replaceChildren();
-    const records = state.backupHistory.filter((entry) => entry?.backup?.data);
+    const records = state.backupHistory.filter(Boolean);
 
     records.forEach((entry) => {
       const item = document.createElement("li");
@@ -936,6 +1021,8 @@
       const actions = document.createElement("div");
       const restore = document.createElement("button");
       const download = document.createElement("button");
+      const showInFolder = document.createElement("button");
+      const deleteButton = document.createElement("button");
       const actionLabel = entry.type === "import"
         ? "Imported"
         : entry.type === "restore"
@@ -955,6 +1042,9 @@
 
       title.textContent = `${actionLabel}: ${entry.sourceName || "Local backup"}`;
       detail.textContent = `${Store.formatDateTime(entry.createdAt)} · ${formatBytes(metadata.size)}`;
+      if (entry.downloadedFileOnly) {
+        detail.textContent += entry.folderBackup ? " · Folder backup" : " · Downloaded file only";
+      }
       meta.textContent = countDetails;
       meta.className = "backup-history-meta";
       copy.append(title, detail, meta);
@@ -968,10 +1058,18 @@
       restore.type = "button";
       restore.className = "secondary-button";
       restore.textContent = "Restore";
+      restore.disabled = !entry.backup?.data;
+      if (restore.disabled) restore.title = entry.folderBackup
+        ? "This backup is stored in the selected folder."
+        : "Import the downloaded JSON file to restore this backup.";
       restore.addEventListener("click", () => restoreBackup(entry.id));
       download.type = "button";
       download.className = "secondary-button";
       download.textContent = "Download copy";
+      download.disabled = !entry.backup?.data;
+      if (download.disabled) download.title = entry.folderBackup
+        ? "This backup already consists of files in the selected folder."
+        : "This backup is stored in the downloaded JSON file.";
       download.addEventListener("click", async () => {
         download.disabled = true;
         download.textContent = "Downloading...";
@@ -985,7 +1083,24 @@
           download.textContent = "Download copy";
         }
       });
-      actions.append(restore, download);
+      showInFolder.type = "button";
+      showInFolder.className = "secondary-button";
+      showInFolder.textContent = entry.folderBackup ? "Folder selected" : "Show in folder";
+      showInFolder.disabled = entry.folderBackup;
+      if (entry.folderBackup) showInFolder.title = entry.downloadLocation;
+      showInFolder.addEventListener("click", async () => {
+        try {
+          await showBackupInFolder(entry);
+        } catch (error) {
+          console.error(error);
+          showStatus("The Downloads folder could not be opened.");
+        }
+      });
+      deleteButton.type = "button";
+      deleteButton.className = "secondary-button backup-delete-button";
+      deleteButton.textContent = "Delete backup";
+      deleteButton.addEventListener("click", () => deleteBackup(entry.id));
+      actions.append(restore, download, showInFolder, deleteButton);
       item.append(copy, actions);
       elements.backupHistoryList.append(item);
     });
@@ -1003,7 +1118,7 @@
       return;
     }
 
-    state.data = await Store.saveData(Store.normalizeData(entry.backup.data));
+    state.data = await Store.saveData(Store.normalizeData(entry.backup.data), { replaceComments: true });
     await recordBackupEvent("restore", createBackup(state.data), entry.sourceName || "Local backup");
     render();
     showStatus("Local backup restored.");
@@ -1011,25 +1126,307 @@
 
   function setBackupExportProgress(isExporting) {
     elements.backupExportProgress.hidden = !isExporting;
-    elements.exportData.disabled = isExporting;
-    elements.importData.disabled = isExporting;
+    [elements.exportData, elements.exportJson, elements.importFolder, elements.importData]
+      .forEach((button) => { button.disabled = isExporting; });
     elements.exportData.setAttribute("aria-busy", String(isExporting));
-    elements.exportData.textContent = isExporting ? "Exporting..." : "Export Data";
+    elements.exportData.textContent = isExporting ? "Working..." : "Export Folder";
+  }
+
+  function safeBackupFileName(value, fallback) {
+    const cleaned = String(value || "")
+      .normalize("NFKD")
+      .replace(/[^a-zA-Z0-9._-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 80);
+    return cleaned || fallback;
+  }
+
+  async function writeBackupFile(directory, name, contents) {
+    const handle = await directory.getFileHandle(name, { create: true });
+    const writable = await handle.createWritable();
+    await writable.write(contents);
+    await writable.close();
+    return contents instanceof Blob ? contents.size : new Blob([contents]).size;
+  }
+
+  function getDataUrlExtension(dataUrl) {
+    const mime = /^data:([^;,]+)/i.exec(dataUrl)?.[1]?.toLowerCase() || "";
+    return {
+      "image/png": "png",
+      "image/jpeg": "jpg",
+      "image/webp": "webp",
+      "image/gif": "gif",
+      "image/svg+xml": "svg"
+    }[mime] || "bin";
+  }
+
+  async function exportBackupFolder(parentDirectory, timestamp) {
+    const folderStamp = new Date(timestamp).toISOString().replace(/[:.]/g, "-");
+    const folderName = `todo-list-cart-backup-${folderStamp}`;
+    const backupDirectory = await parentDirectory.getDirectoryHandle(folderName, { create: true });
+    const productsDirectory = await backupDirectory.getDirectoryHandle("products", { create: true });
+    const resourcesDirectory = await backupDirectory.getDirectoryHandle("resources", { create: true });
+    const resourceFiles = new Map();
+    let totalSize = 0;
+
+    const externalizeResources = async (value) => {
+      if (typeof value === "string" && value.startsWith("data:")) {
+        if (resourceFiles.has(value)) {
+          return { $todoListCartResource: resourceFiles.get(value) };
+        }
+        const extension = getDataUrlExtension(value);
+        const resourceName = `resource-${String(resourceFiles.size + 1).padStart(5, "0")}.${extension}`;
+        const relativePath = `resources/${resourceName}`;
+        resourceFiles.set(value, relativePath);
+        const blob = await (await fetch(value)).blob();
+        totalSize += await writeBackupFile(resourcesDirectory, resourceName, blob);
+        return { $todoListCartResource: relativePath };
+      }
+      if (Array.isArray(value)) {
+        const result = [];
+        for (const item of value) result.push(await externalizeResources(item));
+        return result;
+      }
+      if (value && typeof value === "object") {
+        const result = {};
+        for (const [key, item] of Object.entries(value)) {
+          result[key] = await externalizeResources(item);
+        }
+        return result;
+      }
+      return value;
+    };
+
+    const writeJson = async (directory, name, value) => {
+      const portableValue = await externalizeResources(value);
+      totalSize += await writeBackupFile(
+        directory,
+        name,
+        new Blob([JSON.stringify(portableValue)], { type: "application/json" })
+      );
+    };
+
+    const productFiles = [];
+    for (const [index, product] of state.data.products.entries()) {
+      const name = `${String(index + 1).padStart(4, "0")}-${safeBackupFileName(product.id, "product")}.json`;
+      await writeJson(productsDirectory, name, product);
+      productFiles.push(`products/${name}`);
+    }
+
+    await writeJson(backupDirectory, "settings.json", state.data.settings);
+    await writeJson(backupDirectory, "categories.json", state.data.categories);
+    await writeJson(backupDirectory, "vendors.json", state.data.vendors);
+    await writeJson(backupDirectory, "carts.json", state.data.carts);
+    await writeJson(backupDirectory, "orders.json", state.data.orders);
+    await writeJson(backupDirectory, "store-state.json", {
+      activeCartId: state.data.activeCartId,
+      wishlist: state.data.wishlist
+    });
+
+    const manifest = {
+      format: "todo-list-cart-folder-backup",
+      version: 2,
+      exportedAt: new Date(timestamp).toISOString(),
+      productFiles,
+      files: {
+        settings: "settings.json",
+        categories: "categories.json",
+        vendors: "vendors.json",
+        carts: "carts.json",
+        orders: "orders.json",
+        storeState: "store-state.json"
+      },
+      resourceCount: resourceFiles.size
+    };
+    totalSize += await writeBackupFile(
+      backupDirectory,
+      "manifest.json",
+      new Blob([JSON.stringify(manifest, null, 2)], { type: "application/json" })
+    );
+
+    return { folderName, totalSize };
   }
 
   async function exportData() {
+    if (!globalThis.showDirectoryPicker) {
+      showStatus("Folder backups are not supported by this browser version.");
+      return;
+    }
+
+    let parentDirectory;
+    try {
+      // This must run directly from the click so the browser can show its
+      // permission prompt and the user explicitly chooses the destination.
+      parentDirectory = await globalThis.showDirectoryPicker({ mode: "readwrite" });
+    } catch (error) {
+      if (error?.name !== "AbortError") {
+        console.error(error);
+        showStatus("The selected folder could not be accessed.");
+      }
+      return;
+    }
+
     setBackupExportProgress(true);
 
     try {
-      await new Promise((resolve) => window.setTimeout(resolve, 80));
       const timestamp = Date.now();
-      const fileName = getBackupFileName(timestamp);
+      const result = await exportBackupFolder(parentDirectory, timestamp);
       const backup = createBackup(state.data, timestamp);
-      const entry = await recordBackupEvent("export", backup, fileName);
-      await downloadBackup(backup, fileName, entry.id);
+      backup.metadata.size = result.totalSize;
+      const entry = await recordBackupEvent("export", backup, result.folderName, {
+        keepSnapshot: false,
+        folderBackup: true,
+        downloadLocation: `${parentDirectory.name}/${result.folderName}`
+      });
+      showStatus(`Backup folder created: ${entry.downloadLocation}`);
     } catch (error) {
       console.error(error);
-      showStatus("The backup could not be exported yet. Please try again.");
+      showStatus(error instanceof Error ? error.message : "The backup folder could not be created.");
+    } finally {
+      setBackupExportProgress(false);
+    }
+  }
+
+  async function exportJsonData() {
+    const timestamp = Date.now();
+    const fileName = getBackupFileName(timestamp);
+    let fileHandle = null;
+
+    if (globalThis.showSaveFilePicker) {
+      try {
+        fileHandle = await globalThis.showSaveFilePicker({
+          suggestedName: fileName,
+          types: [{ description: "JSON backup", accept: { "application/json": [".json"] } }]
+        });
+      } catch (error) {
+        if (error?.name !== "AbortError") showStatus("The JSON destination could not be selected.");
+        return;
+      }
+    }
+
+    setBackupExportProgress(true);
+    try {
+      const backup = createBackup(state.data, timestamp);
+      const blob = new Blob([JSON.stringify(backup)], { type: "application/json" });
+      backup.metadata.size = blob.size;
+
+      if (fileHandle) {
+        const writable = await fileHandle.createWritable();
+        await writable.write(blob);
+        await writable.close();
+      } else {
+        await downloadBackup(backup, fileName);
+      }
+
+      await recordBackupEvent("export", backup, fileName, {
+        keepSnapshot: false,
+        downloadLocation: fileHandle?.name || fileName
+      });
+      showStatus(`JSON backup created: ${fileHandle?.name || fileName}`);
+    } catch (error) {
+      console.error(error);
+      showStatus(error instanceof Error ? error.message : "The JSON backup could not be created.");
+    } finally {
+      setBackupExportProgress(false);
+    }
+  }
+
+  async function getBackupFileFromPath(rootDirectory, relativePath) {
+    const parts = String(relativePath || "").split("/").filter(Boolean);
+    if (!parts.length || parts.some((part) => part === "." || part === "..")) {
+      throw new Error("The backup contains an invalid file path.");
+    }
+    let directory = rootDirectory;
+    for (const part of parts.slice(0, -1)) {
+      directory = await directory.getDirectoryHandle(part);
+    }
+    return (await directory.getFileHandle(parts.at(-1))).getFile();
+  }
+
+  async function importBackupFolder(directory) {
+    const readJson = async (path) => JSON.parse(await (await getBackupFileFromPath(directory, path)).text());
+    const manifest = await readJson("manifest.json");
+    if (manifest?.format !== "todo-list-cart-folder-backup" || Number(manifest.version) !== 2) {
+      throw new Error("The selected folder is not a supported ToDoList Cart backup.");
+    }
+
+    const resourceCache = new Map();
+    const hydrateResources = async (value) => {
+      if (value && typeof value === "object" && !Array.isArray(value)
+          && typeof value.$todoListCartResource === "string") {
+        const path = value.$todoListCartResource;
+        if (!resourceCache.has(path)) {
+          const file = await getBackupFileFromPath(directory, path);
+          resourceCache.set(path, await Store.fileToDataUrl(file));
+        }
+        return resourceCache.get(path);
+      }
+      if (Array.isArray(value)) {
+        const result = [];
+        for (const item of value) result.push(await hydrateResources(item));
+        return result;
+      }
+      if (value && typeof value === "object") {
+        const result = {};
+        for (const [key, item] of Object.entries(value)) result[key] = await hydrateResources(item);
+        return result;
+      }
+      return value;
+    };
+    const readPortableJson = async (path) => hydrateResources(await readJson(path));
+    const products = [];
+    for (const path of manifest.productFiles || []) products.push(await readPortableJson(path));
+
+    const files = manifest.files || {};
+    const [settings, categories, vendors, carts, orders, storeState] = await Promise.all([
+      readPortableJson(files.settings),
+      readPortableJson(files.categories),
+      readPortableJson(files.vendors),
+      readPortableJson(files.carts),
+      readPortableJson(files.orders),
+      readPortableJson(files.storeState)
+    ]);
+    return {
+      products,
+      settings,
+      categories,
+      vendors,
+      carts,
+      orders,
+      activeCartId: storeState.activeCartId,
+      wishlist: storeState.wishlist
+    };
+  }
+
+  async function importDataFolder() {
+    if (!globalThis.showDirectoryPicker) {
+      showStatus("Folder imports are not supported by this browser version.");
+      return;
+    }
+    let directory;
+    try {
+      directory = await globalThis.showDirectoryPicker({ mode: "read" });
+    } catch (error) {
+      if (error?.name !== "AbortError") showStatus("The selected folder could not be accessed.");
+      return;
+    }
+
+    setBackupExportProgress(true);
+    try {
+      const importedData = await importBackupFolder(directory);
+      if (!window.confirm("Import this folder backup? It will replace the current products, carts, orders, categories, vendors, and settings.")) return;
+      state.data = await Store.saveData(Store.normalizeData(importedData), { replaceComments: true });
+      const backup = createBackup(state.data);
+      await recordBackupEvent("import", backup, directory.name, {
+        keepSnapshot: false,
+        folderBackup: true,
+        downloadLocation: directory.name
+      });
+      render();
+      showStatus(`Backup folder imported: ${directory.name}`);
+    } catch (error) {
+      console.error(error);
+      showStatus(error instanceof Error ? error.message : "The backup folder could not be imported.");
     } finally {
       setBackupExportProgress(false);
     }
@@ -1043,8 +1440,8 @@
     }
 
     try {
-      if (file.size > 5 * 1024 * 1024) {
-        throw new Error("Backup files must be smaller than 5 MB.");
+      if (file.size > 1024 * 1024 * 1024) {
+        throw new Error("Backup files must be smaller than 1 GB.");
       }
 
       const parsed = JSON.parse(await file.text());
@@ -1062,10 +1459,12 @@
         return;
       }
 
-      state.data = await Store.saveData(Store.normalizeData(importedData));
-      await recordBackupEvent("import", createBackup(state.data), file.name || "Imported backup");
+      state.data = await Store.saveData(Store.normalizeData(importedData), { replaceComments: true });
+      const backup = createBackup(state.data);
+      backup.metadata.size = file.size;
+      await recordBackupEvent("import", backup, file.name || "Imported backup", { keepSnapshot: false });
       render();
-      showStatus("Backup imported and saved to local history.");
+      showStatus("JSON backup imported and recorded in local history.");
     } catch (error) {
       showStatus(error instanceof Error ? error.message : "The backup could not be imported.");
     } finally {
@@ -1089,6 +1488,8 @@
     });
     elements.resetSettings.addEventListener("click", resetSettings);
     elements.exportData.addEventListener("click", exportData);
+    elements.exportJson.addEventListener("click", exportJsonData);
+    elements.importFolder.addEventListener("click", importDataFolder);
     elements.importData.addEventListener("click", () => elements.importDataFile.click());
     elements.importDataFile.addEventListener("change", importDataFile);
     document.querySelectorAll("[data-preview-layout]").forEach((button) => {
@@ -1195,10 +1596,7 @@
       window.history.replaceState(null, "", url);
     }
     bindEvents();
-    [state.data, state.backupHistory] = await Promise.all([
-      Store.loadData(),
-      Store.loadBackupHistory()
-    ]);
+    state.data = await Store.loadData();
     render();
   }
 

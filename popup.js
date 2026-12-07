@@ -193,60 +193,22 @@
     return skeleton;
   }
 
-  async function waitForRenderedProductImages() {
-    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-    const images = [...document.querySelectorAll("#product-list img")];
-    await Promise.race([
-      Promise.all(images.map((image) => {
-        if (image.complete) return Promise.resolve();
-        return new Promise((resolve) => {
-          image.addEventListener("load", resolve, { once: true });
-          image.addEventListener("error", resolve, { once: true });
-        });
-      })),
-      new Promise((resolve) => window.setTimeout(resolve, 4000))
-    ]);
-  }
-
-  function dismissDemoLoadingSkeleton(skeleton) {
-    if (!skeleton?.isConnected) return;
-    skeleton.classList.add("is-ready");
-    window.setTimeout(() => skeleton.remove(), 260);
-  }
-
   async function toggleDemoData() {
-    if (!elements.demoDataToggle) return;
-    const label = elements.demoDataToggle.closest(".demo-data-toggle");
-    const requested = elements.demoDataToggle.checked;
-    const loadingStartedAt = performance.now();
+    const toggle = elements.demoDataToggle;
+    if (!toggle) return;
+    const requested = toggle.checked;
+    toggle.disabled = true;
     const skeleton = showDemoLoadingSkeleton(requested);
-    elements.demoDataToggle.disabled = true;
-    label?.classList.add("is-busy");
     try {
-      const demoState = await Store.loadDemoState();
-      if (requested) {
-        const originalData = demoState.enabled ? demoState.originalData : state.data;
-        await Store.saveDemoState({ enabled: true, version: DEMO_DATA_VERSION, originalData });
-        state.data = await Store.saveData(createDemoData());
-      } else {
-        state.data = await Store.saveData(demoState.originalData || Store.normalizeData({}));
-        await Store.saveDemoState({ enabled: false, version: DEMO_DATA_VERSION, originalData: null });
-      }
+      state.data = await Store.switchDemoStore(requested, DEMO_DATA_VERSION, createDemoData);
       renderDemoToggle(requested);
       render();
-      await waitForRenderedProductImages();
-      const minimumSkeletonTime = 500;
-      const remainingTime = minimumSkeletonTime - (performance.now() - loadingStartedAt);
-      if (remainingTime > 0) {
-        await new Promise((resolve) => window.setTimeout(resolve, remainingTime));
-      }
     } catch (error) {
-      console.error("Unable to toggle demo data.", error);
-      renderDemoToggle(!requested);
+      console.error("Unable to switch stores", error);
+      renderDemoToggle((await Store.loadDemoState().catch(() => null))?.enabled ?? !requested);
     } finally {
-      elements.demoDataToggle.disabled = false;
-      label?.classList.remove("is-busy");
-      dismissDemoLoadingSkeleton(skeleton);
+      toggle.disabled = false;
+      skeleton?.remove();
     }
   }
 
@@ -577,6 +539,8 @@
           const image = document.createElement("img");
 
           slide.className = "product-carousel-slide";
+          image.loading = "lazy";
+          image.decoding = "async";
           image.src = entry.cardSrc || entry.src;
           image.alt = `${product.title} product image ${index + 1} of ${images.length}`;
           fitCardImage(image);
@@ -610,6 +574,8 @@
         container.append(track, previous, next, dots);
       } else {
         const image = document.createElement("img");
+        image.loading = "lazy";
+        image.decoding = "async";
         image.src = images[0].cardSrc || images[0].src;
         image.alt = `${product.title} product image`;
         fitCardImage(image);
@@ -1015,6 +981,17 @@
     }
 
     const visibleProducts = getVisibleProducts();
+    const sort = document.querySelector("#catalog-sort")?.value;
+    const comparators = {
+      "price-asc": (a, b) => Number(a.price) - Number(b.price),
+      "price-desc": (a, b) => Number(b.price) - Number(a.price),
+      priority: (a, b) => Store.getStars(b.priority).length - Store.getStars(a.priority).length,
+      newest: (a, b) => b.createdAt - a.createdAt,
+      oldest: (a, b) => a.createdAt - b.createdAt,
+      name: (a, b) => a.title.localeCompare(b.title),
+      stock: (a, b) => Store.getUnitsInStock(b) - Store.getUnitsInStock(a)
+    };
+    if (Object.hasOwn(comparators, sort)) visibleProducts.sort(comparators[sort]);
     const totalPages = Math.max(1, Math.ceil(visibleProducts.length / state.pageSize));
     state.currentPage = Math.min(state.currentPage, totalPages);
     const pageStart = (state.currentPage - 1) * state.pageSize;
@@ -1417,7 +1394,7 @@
         relatedProductIds: state.relationSelections?.related || [],
         bundleProductIds: state.relationSelections?.bundle || [],
         addonProductIds: state.relationSelections?.addons || [],
-        images: await Store.prepareCardImages(images)
+        images
       };
 
       setProductSaving(true, "Saving product...");
@@ -1426,31 +1403,31 @@
         const existingProduct = state.data.products.find((product) => product.id === state.editProductId);
 
         if (existingProduct) {
-          state.data.products = state.data.products.map((product) => (
-            product.id === state.editProductId
-              ? Store.normalizeProduct({
-                ...existingProduct,
-                ...productValues,
-                // The gallery is authoritative on edit; do not restore a removed legacy primary image.
-                image: "",
-                imageName: ""
-              })
-              : product
-          ));
-          state.data.products = Store.setRelatedProductLinks(
-            state.data.products,
-            state.editProductId,
-            productValues.relatedProductIds
-          );
-          updateProductVendors(state.editProductId, state.selectedVendorIds);
-          await Store.saveData(state.data);
+          const fields = { ...productValues };
+          for (const key of Object.keys(fields)) {
+            if (fields[key] === existingProduct[key]) delete fields[key];
+          }
+          fields.relatedProductIds = productValues.relatedProductIds;
+          const galleryUnchanged = images.length === existingProduct.images.length
+            && images.every((image, index) => {
+              const saved = existingProduct.images[index];
+              return image.src === saved.src && image.name === saved.name && image.cardSrc === saved.cardSrc;
+            });
+          if (galleryUnchanged) {
+            delete fields.images;
+          } else {
+            fields.images = await Store.prepareCardImages(images);
+            fields.image = "";
+            fields.imageName = "";
+          }
+          await Store.saveProductEdit(state.editProductId, fields, state.selectedVendorIds);
           setProductSaving(true, "Opening saved product...");
           window.location.href = Store.getExtensionUrl(`product.html?id=${encodeURIComponent(state.editProductId)}`);
           return;
         }
       }
 
-      const createdProduct = Store.createProduct(productValues);
+      const createdProduct = Store.createProduct({ ...productValues, images: await Store.prepareCardImages(images) });
       state.data.products.unshift(createdProduct);
       state.data.products = Store.setRelatedProductLinks(
         state.data.products,
@@ -1545,19 +1522,13 @@
     showWishlistSaving(card, action, product.title);
 
     const saveTask = state.wishlistSaveQueue.then(async () => {
-      const latest = await Store.loadData();
-      latest.wishlist = adding
-        ? [...new Set([...latest.wishlist, productId])]
-        : latest.wishlist.filter((id) => id !== productId);
-      state.data = await Store.saveData(latest);
+      state.data.wishlist = await Store.saveWishlistItem(productId, adding, state.data.wishlist);
     });
     state.wishlistSaveQueue = saveTask.catch(() => {});
     try {
-      await Promise.all([saveTask, new Promise((resolve) => setTimeout(resolve, 550))]);
-      state.data = await Store.loadData();
+      await saveTask;
     } catch (error) {
       console.error("Could not update wishlist", error);
-      state.data = await Store.loadData();
       window.alert("Could not update the wishlist. Please try again.");
     } finally {
       state.wishlistPending.delete(productId);
@@ -1619,55 +1590,40 @@
         item.productId === productId ? { ...item, done } : item
       ))
     });
-    state.data.products = state.data.products.map((product) => {
-      if (product.id !== productId) {
-        return product;
-      }
-
-      const completedUnits = Math.max(0, Number(product.completedUnits || 0) + (done ? 1 : -1));
-      return {
-        ...product,
-        completedUnits,
-        inStock: done && completedUnits >= Number(product.availableUnits) ? false : product.inStock
-      };
-    });
     await persistAndRender();
   }
 
   async function checkoutAll() {
+    if (elements.checkoutAll.disabled) return;
     const activeCart = getActiveCart();
     const productsById = new Map(state.data.products.map((product) => [product.id, product]));
-    const order = Store.createOrder(activeCart, productsById);
+    const order = Store.createOrder({ ...activeCart, items: activeCart.items.filter((item) => !item.checkedOut) }, productsById);
 
     if (!order.items.length) {
       return;
     }
 
-    state.data.orders.unshift(order);
-
-    const newlyCompleted = activeCart.items.filter((item) => !item.done);
-    state.data.products = state.data.products.map((product) => {
-      const completedNow = newlyCompleted.filter((item) => item.productId === product.id).length;
-
-      if (!completedNow) {
-        return product;
-      }
-
-      const completedUnits = Number(product.completedUnits || 0) + completedNow;
-      return {
-        ...product,
-        completedUnits,
-        inStock: completedUnits >= Number(product.availableUnits) ? false : product.inStock
-      };
-    });
-
-    setActiveCart({
+    const checkoutCart = {
       ...activeCart,
       items: state.data.settings.checkoutBehavior === "clear"
         ? []
-        : activeCart.items.map((item) => ({ ...item, done: true }))
-    });
-    await persistAndRender();
+        : activeCart.items.map((item) => ({ ...item, done: true, checkedOut: true }))
+    };
+    const next = {
+      ...state.data,
+      orders: [order, ...state.data.orders],
+      products: Store.applyCheckoutStock(state.data.products, order.items),
+      carts: state.data.carts.map((cart) => cart.id === activeCart.id ? checkoutCart : cart)
+    };
+    elements.checkoutAll.disabled = true;
+    try {
+      state.data = await Store.saveCartData(next, state.data);
+    } catch (error) {
+      console.error("Could not create order", error);
+      window.alert("The order could not be created. Please try again.");
+    } finally {
+      render();
+    }
   }
 
   async function clearDone() {
@@ -1888,6 +1844,10 @@
   }
 
   function bindEvents() {
+    document.querySelector("#catalog-sort")?.addEventListener("change", () => {
+      state.currentPage = 1;
+      renderProducts();
+    });
     elements.productForm?.addEventListener("submit", addProduct);
     elements.cartForm?.addEventListener("submit", createCart);
     elements.deleteCart?.addEventListener("click", deleteActiveCart);
@@ -2302,26 +2262,15 @@
     state.data = await Store.loadData();
     const demoState = await Store.loadDemoState();
     if (demoState.enabled && demoState.version < DEMO_DATA_VERSION) {
-      state.data = await Store.saveData(createDemoData());
-      await Store.saveDemoState({ ...demoState, version: DEMO_DATA_VERSION });
+      state.data = await Store.switchDemoStore(true, DEMO_DATA_VERSION, createDemoData);
     }
     renderDemoToggle(demoState.enabled);
-    const preparedProducts = await Promise.all(state.data.products.map(async (product) => {
-      const images = await Store.prepareCardImages(product.images || []);
-      return {
-        ...product,
-        images,
-        image: images[0]?.src || "",
-        imageName: images[0]?.name || ""
-      };
-    }));
-    if (preparedProducts.some((product, index) => product.images.some((image, imageIndex) => image.cardSrc !== state.data.products[index].images[imageIndex]?.cardSrc))) {
-      state.data.products = preparedProducts;
-      state.data = await Store.saveData(state.data);
-    }
     Store.watchDataChanges(async () => {
       state.data = await Store.loadData();
       render();
+    }, (wishlist) => {
+      state.data.wishlist = wishlist;
+      if (!state.wishlistPending.size) render();
     });
     const savedPageSize = Number(localStorage.getItem("todoListCart.productsPerPage"));
     state.pageSize = [6, 12, 24, 48].includes(savedPageSize)

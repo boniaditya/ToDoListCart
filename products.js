@@ -168,6 +168,8 @@
           const image = document.createElement("img");
 
           slide.className = "product-carousel-slide";
+          image.loading = "lazy";
+          image.decoding = "async";
           image.src = entry.cardSrc || entry.src;
           image.alt = `${product.title} product image ${index + 1} of ${images.length}`;
           fitCardImage(image);
@@ -202,6 +204,8 @@
         container.append(track, previous, next, dots);
       } else {
         const image = document.createElement("img");
+        image.loading = "lazy";
+        image.decoding = "async";
         image.src = images[0].cardSrc || images[0].src;
         image.alt = `${product.title} product image`;
         fitCardImage(image);
@@ -532,19 +536,13 @@
     showWishlistSaving(card, action, product.title);
 
     const saveTask = state.wishlistSaveQueue.then(async () => {
-      const latest = await Store.loadData();
-      latest.wishlist = adding
-        ? [...new Set([...latest.wishlist, productId])]
-        : latest.wishlist.filter((id) => id !== productId);
-      state.data = await Store.saveData(latest);
+      state.data.wishlist = await Store.saveWishlistItem(productId, adding, state.data.wishlist);
     });
     state.wishlistSaveQueue = saveTask.catch(() => {});
     try {
-      await Promise.all([saveTask, new Promise((resolve) => setTimeout(resolve, 550))]);
-      state.data = await Store.loadData();
+      await saveTask;
     } catch (error) {
       console.error("Could not update wishlist", error);
-      state.data = await Store.loadData();
       window.alert("Could not update the wishlist. Please try again.");
     } finally {
       state.wishlistPending.delete(productId);
@@ -553,6 +551,8 @@
   }
 
   function openProductDetail(productId, tabName = "") {
+    const product = state.data.products.find((entry) => entry.id === productId);
+    if (product) Store.setProductOpeningPreview(product);
     const tabQuery = tabName ? `&tab=${encodeURIComponent(tabName)}` : "";
     window.location.href = Store.getExtensionUrl(`product.html?id=${encodeURIComponent(productId)}${tabQuery}`);
   }
@@ -687,24 +687,14 @@
 
   async function init() {
     bindEvents();
-    state.data = await Store.loadData();
-    await Store.loadBundledIconCollections();
-    const preparedProducts = await Promise.all(state.data.products.map(async (product) => {
-      const images = await Store.prepareCardImages(product.images || []);
-      return {
-        ...product,
-        images,
-        image: images[0]?.src || "",
-        imageName: images[0]?.name || ""
-      };
-    }));
-    if (preparedProducts.some((product, index) => product.images.some((image, imageIndex) => image.cardSrc !== state.data.products[index].images[imageIndex]?.cardSrc))) {
-      state.data.products = preparedProducts;
-      state.data = await Store.saveData(state.data);
-    }
+    const [data] = await Promise.all([Store.loadData(), Store.loadBundledIconCollections()]);
+    state.data = data;
     Store.watchDataChanges(async () => {
       state.data = await Store.loadData();
       render();
+    }, (wishlist) => {
+      state.data.wishlist = wishlist;
+      if (!state.wishlistPending.size) render();
     });
     render();
   }

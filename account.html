@@ -400,22 +400,24 @@
             <div class="section-heading settings-subhead">
               <div>
                 <h2>Data Backup</h2>
-                <p class="settings-help">Export all products, vendors, carts, orders, categories, and settings, or restore them from a JSON backup.</p>
+                <p class="settings-help">Export or import either a structured backup folder or a compatible single JSON file. Folder backups are recommended for large stores.</p>
               </div>
             </div>
             <div class="data-backup">
-              <button type="button" id="export-data" class="secondary-button">Export Data</button>
-              <button type="button" id="import-data" class="secondary-button">Import Data</button>
+              <button type="button" id="export-data" class="secondary-button">Export Folder</button>
+              <button type="button" id="export-json" class="secondary-button">Export JSON</button>
+              <button type="button" id="import-folder" class="secondary-button">Import Folder</button>
+              <button type="button" id="import-data" class="secondary-button">Import JSON</button>
               <input id="import-data-file" type="file" accept=".json,application/json" hidden>
               <div id="backup-export-progress" class="backup-export-progress" role="status" aria-live="polite" hidden>
                 <span class="backup-export-spinner" aria-hidden="true"></span>
-                <strong>Creating backup file...</strong>
+                <strong>Processing backup...</strong>
                 <span class="backup-export-bar" aria-hidden="true"><i></i></span>
               </div>
             </div>
             <div class="backup-history" aria-labelledby="backup-history-heading">
               <h3 id="backup-history-heading">Backup history</h3>
-              <p class="settings-help">Exports and imports are kept as extension-local restore snapshots. Download a fresh local copy whenever you need it. The saved file location is remembered after each download.</p>
+              <p class="settings-help">Exports and imports are kept as extension-local restore snapshots. You can reveal downloaded files in their folder, download another copy, or delete snapshots you no longer need.</p>
               <ul id="backup-history-list" class="backup-history-list"></ul>
               <p id="empty-backup-history" class="settings-help">No backups have been recorded yet.</p>
             </div>

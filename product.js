@@ -78,6 +78,7 @@
     duplicateStatus: document.querySelector("#duplicate-status"),
     addCart: document.querySelector("#detail-add-cart"),
     buyNow: document.querySelector("#detail-buy-now"),
+    wishlist: document.querySelector("#detail-wishlist"),
     removeCart: document.querySelector("#detail-remove-cart"),
     done: document.querySelector("#detail-done"),
     deleteProduct: document.querySelector("#detail-delete"),
@@ -433,12 +434,26 @@
       return;
     }
 
-    state.data.products = state.data.products.map((product) => (
-      product.id === state.productId
-        ? { ...product, comments: (product.comments || []).filter((comment) => comment.id !== commentId) }
-        : product
-    ));
-    await persistAndRender();
+    await saveCommentChange((comments) => comments.filter((comment) => comment.id !== commentId));
+  }
+
+  async function saveCommentChange(update) {
+    const product = getProduct();
+    if (!product) return false;
+    try {
+      const comments = await Store.updateProductComments(product, update);
+      const current = getProduct();
+      if (current) {
+        current.comments = comments;
+        renderComments(current);
+        Store.renderHeaderCommentBadges(state.data);
+      }
+      return true;
+    } catch (error) {
+      console.error("Could not save comment change", error);
+      window.alert("Could not save the comment change. Please try again.");
+      return false;
+    }
   }
 
   function editComment(comment) {
@@ -908,11 +923,20 @@
     renderComments(product);
     elements.cartCount.textContent = cartCount;
     elements.cartStatus.textContent = activeItem
-      ? `In ${activeCart.name}${activeItem.done ? " and checked out" : ""}`
+      ? `In ${activeCart.name}${activeItem.checkedOut ? " and checked out" : ""}`
       : `Not in ${activeCart.name}`;
     elements.stockStatus.hidden = product.inStock;
     elements.addCart.disabled = Boolean(activeItem) || !product.inStock;
+    elements.addCart.textContent = activeItem ? "Added to Cart" : "Add to Cart";
     elements.buyNow.disabled = !product.inStock;
+    const isWishlisted = state.data.wishlist.includes(state.productId);
+    elements.wishlist.setAttribute("aria-pressed", String(isWishlisted));
+    elements.wishlist.setAttribute("aria-label", isWishlisted
+      ? `Remove ${product.title} from wishlist`
+      : `Add ${product.title} to wishlist`);
+    elements.wishlist.querySelector("span").textContent = isWishlisted
+      ? "Remove from Wishlist"
+      : "Add to Wishlist";
     elements.removeCart.disabled = !activeItem;
     elements.done.disabled = !activeItem;
     elements.done.checked = Boolean(activeItem?.done);
@@ -956,16 +980,11 @@
     const images = [...state.commentImages];
 
     try {
-      state.data.products = state.data.products.map((product) => {
-        if (product.id !== state.productId) return product;
-        const comments = state.editingCommentId
-          ? (product.comments || []).map((comment) => comment.id === state.editingCommentId
-            ? { ...comment, title, text, images }
-            : comment)
-          : [...(product.comments || []), { id: Store.createId("comment"), title, text, images, createdAt: Date.now() }];
-        return { ...product, comments };
-      });
-      await persistAndRender();
+      const editingId = state.editingCommentId;
+      const saved = await saveCommentChange((comments) => editingId
+        ? comments.map((comment) => comment.id === editingId ? { ...comment, title, text, images } : comment)
+        : [...comments, { id: Store.createId("comment"), title, text, images, createdAt: Date.now() }]);
+      if (!saved) return;
       setResourceTab("comments");
       elements.commentsPanel.scrollIntoView({ behavior: "smooth", block: "start" });
       elements.commentForm.reset();
@@ -1053,7 +1072,7 @@
     const activeCart = getActiveCart();
     const product = getProduct();
 
-    if (getActiveItem() || !product?.inStock) {
+    if (elements.addCart.disabled || getActiveItem() || !product?.inStock) {
       return;
     }
 
@@ -1068,7 +1087,7 @@
         addedAt: Date.now()
       }));
 
-    setActiveCart({
+    const updatedCart = {
       ...activeCart,
       items: [{
         id: Store.createId("item"),
@@ -1076,9 +1095,29 @@
         done: false,
         addedAt: Date.now()
       }, ...addonItems, ...activeCart.items]
-    });
-
-    await persistAndRender();
+    };
+    const next = {
+      ...state.data,
+      carts: state.data.carts.map((cart) => cart.id === activeCart.id ? updatedCart : cart)
+    };
+    elements.addCart.disabled = true;
+    elements.addCart.setAttribute("aria-busy", "true");
+    elements.addCart.textContent = "Adding…";
+    try {
+      state.data = await Store.saveCartData(next, state.data);
+      elements.cartCount.textContent = updatedCart.items.length;
+      elements.cartStatus.textContent = `In ${updatedCart.name}`;
+      elements.removeCart.disabled = false;
+      elements.done.disabled = false;
+      elements.done.checked = false;
+    } catch (error) {
+      console.error("Could not add product to cart", error);
+      elements.cartStatus.textContent = "Could not add this item. Try again.";
+    } finally {
+      elements.addCart.removeAttribute("aria-busy");
+      elements.addCart.disabled = Boolean(getActiveItem()) || !getProduct()?.inStock;
+      elements.addCart.textContent = getActiveItem() ? "Added to Cart" : "Add to Cart";
+    }
   }
 
   async function buyNow() {
@@ -1089,6 +1128,27 @@
     }
 
     window.location.href = Store.getExtensionUrl(`buy-now.html?id=${encodeURIComponent(state.productId)}`);
+  }
+
+  async function toggleWishlist() {
+    if (elements.wishlist.disabled) return;
+
+    const isWishlisted = state.data.wishlist.includes(state.productId);
+    elements.wishlist.disabled = true;
+    elements.wishlist.setAttribute("aria-busy", "true");
+    elements.wishlist.querySelector("span").textContent = isWishlisted
+      ? "Removing..."
+      : "Adding...";
+
+    try {
+      state.data.wishlist = isWishlisted
+        ? state.data.wishlist.filter((productId) => productId !== state.productId)
+        : [...new Set([...state.data.wishlist, state.productId])];
+      await persistAndRender();
+    } finally {
+      elements.wishlist.disabled = false;
+      elements.wishlist.removeAttribute("aria-busy");
+    }
   }
 
   async function removeFromCart() {
@@ -1113,18 +1173,6 @@
       items: activeCart.items.map((item) => (
         item.productId === state.productId ? { ...item, done } : item
       ))
-    });
-    state.data.products = state.data.products.map((product) => {
-      if (product.id !== state.productId) {
-        return product;
-      }
-
-      const completedUnits = Math.max(0, Number(product.completedUnits || 0) + (done ? 1 : -1));
-      return {
-        ...product,
-        completedUnits,
-        inStock: done && completedUnits >= Number(product.availableUnits) ? false : product.inStock
-      };
     });
     await persistAndRender();
   }
@@ -1212,66 +1260,6 @@
     window.setTimeout(() => overlay.remove(), 220);
   }
 
-  async function waitForDuplicatePreview(product) {
-    const source = product.images?.[0]?.cardSrc || product.images?.[0]?.src;
-    if (!source) return;
-    const image = new Image();
-    image.src = source;
-    await Promise.race([
-      typeof image.decode === "function"
-        ? image.decode().catch(() => undefined)
-        : new Promise((resolve) => {
-          image.addEventListener("load", resolve, { once: true });
-          image.addEventListener("error", resolve, { once: true });
-        }),
-      new Promise((resolve) => window.setTimeout(resolve, 4000))
-    ]);
-  }
-
-  function revealDuplicateCopy(overlay, product) {
-    const skeleton = overlay.querySelector(".duplicate-product-skeleton");
-    const success = overlay.querySelector(".duplicate-product-success");
-    const heading = overlay.querySelector(".duplicate-creation-heading strong");
-    const visual = document.createElement("div");
-    const imageEntry = product.images?.[0];
-    const badge = document.createElement("span");
-    const copy = document.createElement("div");
-    const title = document.createElement("strong");
-    const meta = document.createElement("span");
-    const actions = document.createElement("div");
-    const open = document.createElement("a");
-    const opening = document.createElement("span");
-
-    heading.textContent = "Your new product is ready";
-    visual.className = "duplicate-success-visual";
-    if (imageEntry?.src) {
-      const image = document.createElement("img");
-      image.src = imageEntry.cardSrc || imageEntry.src;
-      image.alt = "";
-      visual.append(image);
-    } else {
-      visual.textContent = "📦";
-    }
-    badge.className = "duplicate-success-check";
-    badge.textContent = "✓";
-    visual.append(badge);
-    copy.className = "duplicate-success-copy";
-    title.textContent = product.title;
-    meta.textContent = `${Store.getCategoryLabel(state.data, product.department)} · ${Store.getPriorityLabel(product.priority)} · ${Store.formatMoney(product.price, state.data.settings)}`;
-    copy.append(title, meta);
-    actions.className = "duplicate-success-actions";
-    open.className = "primary-button";
-    open.href = Store.getExtensionUrl(`create-product.html?id=${encodeURIComponent(product.id)}`);
-    open.textContent = "Open editor now";
-    opening.className = "duplicate-opening-note";
-    opening.textContent = "Opening the copied product in edit mode…";
-    actions.append(open, opening);
-    success.replaceChildren(visual, copy, actions);
-    skeleton.hidden = true;
-    success.hidden = false;
-    overlay.classList.add("is-complete");
-    open.focus();
-  }
 
   async function duplicateProduct() {
     const product = getProduct();
@@ -1283,7 +1271,6 @@
     setDuplicateProgress(true);
     elements.duplicateStatus.replaceChildren();
     const overlay = createDuplicateCreationOverlay(product);
-    const animationStartedAt = performance.now();
 
     try {
       const copy = Store.createProduct({
@@ -1306,21 +1293,7 @@
         images: (product.images || []).map((image) => ({ ...image }))
       });
 
-      state.data.products.unshift(copy);
-      state.data = await Store.saveData(state.data);
-      await waitForDuplicatePreview(copy);
-      const minimumSkeletonTime = 700;
-      const remainingTime = minimumSkeletonTime - (performance.now() - animationStartedAt);
-      if (remainingTime > 0) await new Promise((resolve) => window.setTimeout(resolve, remainingTime));
-      setDuplicateProgress(false);
-      const message = document.createElement("span");
-      const openCopy = document.createElement("a");
-      message.textContent = `Created ${copy.title}. `;
-      openCopy.href = Store.getExtensionUrl(`create-product.html?id=${encodeURIComponent(copy.id)}`);
-      openCopy.textContent = "Edit the copy";
-      elements.duplicateStatus.append(message, openCopy);
-      revealDuplicateCopy(overlay, copy);
-      await new Promise((resolve) => window.setTimeout(resolve, 720));
+      await Store.saveProductCopy(copy);
       window.location.href = Store.getExtensionUrl(`create-product.html?id=${encodeURIComponent(copy.id)}`);
     } catch (error) {
       console.error("Could not duplicate product", error);
@@ -1341,6 +1314,7 @@
 
     elements.addCart.addEventListener("click", addToCart);
     elements.buyNow.addEventListener("click", buyNow);
+    elements.wishlist.addEventListener("click", toggleWishlist);
     elements.removeCart.addEventListener("click", removeFromCart);
     elements.done.addEventListener("change", () => toggleDone(elements.done.checked));
     elements.commentPanelToggle.addEventListener("click", toggleCommentPanelPlacement);
@@ -1422,14 +1396,32 @@
   }
 
   async function init() {
+    const skeleton = document.querySelector("#product-data-skeleton");
+    const preview = Store.takeProductOpeningPreview(state.productId);
+    if (preview && skeleton) {
+      const heading = document.createElement("h1");
+      heading.textContent = preview.title;
+      skeleton.querySelector(".product-skeleton-title")?.replaceWith(heading);
+      if (preview.description) {
+        const description = document.createElement("p");
+        description.textContent = preview.description;
+        skeleton.querySelector(".product-skeleton-description")?.replaceWith(description);
+      }
+    }
     bindEvents();
     state.data = await Store.loadData();
-    await Store.loadBundledIconCollections();
     render();
     applyCommentPanelPlacement();
-    const skeleton = document.querySelector("#product-data-skeleton");
-    skeleton?.classList.add("is-ready");
-    window.setTimeout(() => skeleton?.remove(), 260);
+    skeleton?.remove();
+    requestAnimationFrame(() => {
+      Store.loadBundledIconCollections().then(() => {
+        const product = getProduct();
+        if (!product) return;
+        renderCategoryNav(product);
+        Store.renderCategory(elements.department, state.data, product.department);
+        if (!product.images.length || !state.data.settings.showImages) renderProductImage(product);
+      });
+    });
   }
 
   init();

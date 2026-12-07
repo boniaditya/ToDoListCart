@@ -1,6 +1,8 @@
 (function () {
   const Store = globalThis.ToDoCartStore;
   const state = { data: Store.normalizeData({}) };
+  let cartActionRunning = false;
+  let savedData;
   const elements = {
     brandName: document.querySelector(".brand-name"),
     departments: document.querySelector(".departments"),
@@ -58,7 +60,7 @@
   }
 
   async function persist(message = "") {
-    state.data = await Store.saveData(state.data);
+    state.data = await Store.saveCartData(state.data, savedData);
     render();
     elements.status.textContent = message;
   }
@@ -175,7 +177,7 @@
     elements.emptyCart.hidden = entries.length > 0;
     elements.clearDone.hidden = entries.length === 0;
     elements.clearDone.disabled = done === 0;
-    elements.checkoutAll.disabled = done === 0;
+    elements.checkoutAll.disabled = !entries.some(({ item }) => item.done && !item.checkedOut);
     elements.cartCount.textContent = String(entries.length);
     elements.cartItemCount.textContent = plural(entries.length, "item");
     elements.cartOpenCount.textContent = `${open} open`;
@@ -204,11 +206,6 @@
     setActiveCart({
       ...activeCart,
       items: activeCart.items.map((item) => item.productId === productId ? { ...item, done } : item)
-    });
-    state.data.products = state.data.products.map((product) => {
-      if (product.id !== productId) return product;
-      const completedUnits = Math.max(0, Number(product.completedUnits || 0) + (done ? 1 : -1));
-      return { ...product, completedUnits, inStock: completedUnits < Number(product.availableUnits) };
     });
     elements.selectionProgress.hidden = false;
     elements.cartList.setAttribute("aria-busy", "true");
@@ -263,7 +260,7 @@
   async function checkout() {
     const activeCart = getActiveCart();
     const productsById = getProductMap();
-    const checkedItems = activeCart.items.filter((item) => item.done);
+    const checkedItems = activeCart.items.filter((item) => item.done && !item.checkedOut);
     if (!checkedItems.length) {
       elements.status.textContent = "Check at least one item before checkout.";
       return;
@@ -282,14 +279,18 @@
       return;
     }
     elements.checkoutProgressLabel.textContent = "Creating your order...";
-    state.data.orders.unshift(order);
+    state.data.orders = [order, ...state.data.orders];
+    state.data.products = Store.applyCheckoutStock(state.data.products, order.items);
     setActiveCart({
       ...activeCart,
-      items: activeCart.items.filter((item) => !item.done)
+      items: activeCart.items.filter((item) => !checkedItems.includes(item))
     });
     elements.checkoutProgressLabel.textContent = "Updating your cart...";
-    await persist("Checkout complete. Your order was added to order history.");
-    elements.checkoutProgress.hidden = true;
+    try {
+      await persist("Checkout complete. Your order was added to order history.");
+    } finally {
+      elements.checkoutProgress.hidden = true;
+    }
   }
 
   async function createCart(event) {
@@ -310,40 +311,62 @@
     await persist("Cart deleted.");
   }
 
+  function cartAction(action) {
+    return async (event) => {
+      event.preventDefault();
+      if (cartActionRunning) return;
+      cartActionRunning = true;
+      savedData = { ...state.data };
+      try {
+        await action(event);
+      } catch (error) {
+        console.error("Cart update failed", error);
+        state.data = savedData;
+        render();
+        elements.status.textContent = "Could not save the cart change. Please try again.";
+      } finally {
+        cartActionRunning = false;
+      }
+    };
+  }
+
   function bindEvents() {
-    elements.cartSelect.addEventListener("change", async () => {
+    elements.cartSelect.addEventListener("change", cartAction(async () => {
       state.data.activeCartId = elements.cartSelect.value;
       await persist();
-    });
-    elements.cartForm.addEventListener("submit", createCart);
-    elements.deleteCart.addEventListener("click", deleteCart);
-    elements.clearDone.addEventListener("click", clearDone);
-    elements.checkoutAll.addEventListener("click", checkout);
+    }));
+    elements.cartForm.addEventListener("submit", cartAction(createCart));
+    elements.deleteCart.addEventListener("click", cartAction(deleteCart));
+    elements.clearDone.addEventListener("click", cartAction(clearDone));
+    elements.checkoutAll.addEventListener("click", cartAction(checkout));
     elements.cartList.addEventListener("change", (event) => {
       const checkbox = event.target.closest("input[type='checkbox']");
-      if (checkbox) toggleDone(checkbox.closest(".cart-page-item").dataset.productId, checkbox.checked);
+      if (checkbox) cartAction(() => toggleDone(checkbox.closest(".cart-page-item").dataset.productId, checkbox.checked))(event);
     });
     elements.cartList.addEventListener("click", (event) => {
       const moveWishlist = event.target.closest(".move-wishlist-button");
       if (moveWishlist) {
-        moveItemToWishlist(moveWishlist.closest(".cart-page-item").dataset.productId, moveWishlist);
+        cartAction(() => moveItemToWishlist(moveWishlist.closest(".cart-page-item").dataset.productId, moveWishlist))(event);
         return;
       }
 
       const remove = event.target.closest(".remove-cart-button");
-      if (remove) removeItem(remove.closest(".cart-page-item").dataset.productId);
+      if (remove) cartAction(() => removeItem(remove.closest(".cart-page-item").dataset.productId))(event);
     });
   }
 
   async function init() {
-    bindEvents();
     state.data = await Store.loadData();
+    bindEvents();
     render();
     const skeleton = document.querySelector("#cart-data-skeleton");
     skeleton?.classList.add("is-ready");
     window.setTimeout(() => skeleton?.remove(), 260);
     Store.watchDataChanges(async () => {
-      state.data = await Store.loadData();
+      if (cartActionRunning) return;
+      const data = await Store.loadData();
+      if (cartActionRunning) return;
+      state.data = data;
       render();
     });
   }

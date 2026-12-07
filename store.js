@@ -1,7 +1,18 @@
 (function () {
   const STORE_KEY = "todoListCart.store";
+  const CART_CHANGES_KEY = "todoListCart.cartChanges";
   const BACKUP_HISTORY_KEY = "todoListCart.backupHistory";
+  const BACKUP_FILE_HISTORY_KEY = "todoListCart.backupFileHistory";
   const DEMO_STATE_KEY = "todoListCart.demoState";
+  const STORE_MODE_KEY = "todoListCart.storeMode";
+  const DEMO_STORE_KEY = "todoListCart.demoStore";
+  const LIVE_COMMENTS_KEY = "todoListCart.liveComments";
+  const DEMO_COMMENTS_KEY = "todoListCart.demoComments";
+  const LIVE_EDITS_KEY = "todoListCart.liveProductEdits";
+  const DEMO_EDITS_KEY = "todoListCart.demoProductEdits";
+  const LIVE_WISHLIST_KEY = "todoListCart.liveWishlist";
+  const DEMO_WISHLIST_KEY = "todoListCart.demoWishlist";
+  let activeStoreMode;
   const LEGACY_PRODUCTS_KEY = "todoListCart.products";
   const LEGACY_TASKS_KEY = "todoListCart.tasks";
   const DEFAULT_CART_ID = "cart-default";
@@ -447,6 +458,7 @@
       id: item.id || createId("item"),
       productId: item.productId,
       done: Boolean(item.done),
+      checkedOut: item.checkedOut === true,
       addedAt: item.addedAt || Date.now()
     };
   }
@@ -690,6 +702,16 @@
     });
   }
 
+  function applyCheckoutStock(products, items) {
+    const counts = new Map();
+    for (const item of items) counts.set(item.productId, (counts.get(item.productId) || 0) + 1);
+    return products.map((product) => {
+      if (!counts.has(product.id)) return product;
+      const completedUnits = product.completedUnits + counts.get(product.id);
+      return { ...product, completedUnits, inStock: product.inStock && completedUnits < Number(product.availableUnits) };
+    });
+  }
+
   function createOrder(cart, productsById) {
     const items = getArray(cart.items)
       .map((item) => {
@@ -804,13 +826,133 @@
     }));
   }
 
+  function mergeCartChanges(data, changes) {
+    if (!changes) return normalizeData(data);
+    return normalizeData({
+      ...data,
+      carts: changes.carts,
+      activeCartId: changes.activeCartId,
+      wishlist: changes.wishlist,
+      products: getArray(data.products).map((product) => ({
+        ...product,
+        ...(hasOwn(changes.stock, product.id) ? changes.stock[product.id] : {})
+      })),
+      orders: [...changes.orders, ...getArray(data.orders)]
+    });
+  }
+
   async function loadData() {
+    activeStoreMode ||= await loadDemoState();
+    return loadStoreWithComments(activeStoreMode.enabled);
+  }
+
+  async function loadStoreWithComments(demo, savedDemo) {
+    const [data, comments, edits, cartChanges, wishlist] = await Promise.all([
+      demo ? (savedDemo ? normalizeData(savedDemo) : readStoreValue(DEMO_STORE_KEY).then(normalizeData)) : loadLiveData(),
+      readStoreValue(demo ? DEMO_COMMENTS_KEY : LIVE_COMMENTS_KEY),
+      readStoreValue(demo ? DEMO_EDITS_KEY : LIVE_EDITS_KEY),
+      demo ? null : readStoreValue(CART_CHANGES_KEY),
+      readStoreValue(demo ? DEMO_WISHLIST_KEY : LIVE_WISHLIST_KEY)
+    ]);
+    for (const [id, edit] of Object.entries(edits || {})) {
+      if (edit.created && !data.products.some((product) => product.id === id)) {
+        data.products.unshift(normalizeProduct({ ...edit.fields, id }));
+      }
+      if (!data.products.some((product) => product.id === id)) continue;
+      data.products = data.products.map((product) => product.id === id
+        ? normalizeProduct({ ...product, ...edit.fields, ...(hasOwn(cartChanges?.stock || {}, id) ? cartChanges.stock[id] : {}) })
+        : product);
+      data.products = setRelatedProductLinks(data.products, id, edit.fields.relatedProductIds);
+      // Older saves passed a Set to extension storage, which can read back as
+      // an object with no recoverable IDs. Keep the base vendor links in that case.
+      const vendorIds = Array.isArray(edit.vendorIds) || edit.vendorIds instanceof Set
+        ? new Set(edit.vendorIds)
+        : null;
+      if (!vendorIds) continue;
+      data.vendors = data.vendors.map((vendor) => {
+        const linked = vendor.productIds.includes(id);
+        const selected = vendorIds.has(vendor.id);
+        if (linked === selected) return vendor;
+        return { ...vendor, productIds: selected ? [...vendor.productIds, id] : vendor.productIds.filter((productId) => productId !== id) };
+      });
+    }
+    if (comments) {
+      data.products = data.products.map((product) => hasOwn(comments, product.id)
+        ? { ...product, comments: comments[product.id] }
+        : product);
+    }
+    if (Array.isArray(wishlist)) {
+      const ids = new Set(data.products.map((product) => product.id));
+      data.wishlist = wishlist.filter((id) => ids.has(id));
+    }
+    return data;
+  }
+
+  async function saveWishlistItem(productId, adding, currentWishlist) {
+    activeStoreMode ||= await loadDemoState();
+    const key = activeStoreMode.enabled ? DEMO_WISHLIST_KEY : LIVE_WISHLIST_KEY;
+    const save = async () => {
+      const saved = await readStoreValue(key);
+      const wishlist = new Set(Array.isArray(saved) ? saved : currentWishlist);
+      if (adding) wishlist.add(productId);
+      else wishlist.delete(productId);
+      const next = [...wishlist];
+      await writeStoreValues({ [key]: next });
+      return next;
+    };
+    return globalThis.navigator?.locks ? navigator.locks.request(key, save) : save();
+  }
+
+  function saveProductCopy(product) {
+    return saveProductEdit(product.id, product, [], true);
+  }
+
+  async function saveProductEdit(id, fields, vendorIds, created = false) {
+    activeStoreMode ||= await loadDemoState();
+    const demo = activeStoreMode.enabled;
+    const key = demo ? DEMO_EDITS_KEY : LIVE_EDITS_KEY;
+    const save = async () => {
+      const edits = await readStoreValue(key) || {};
+      const previous = hasOwn(edits, id) ? edits[id].fields : {};
+      const values = { [key]: { ...edits, [id]: {
+        fields: { ...previous, ...fields },
+        vendorIds: [...vendorIds],
+        created: created || (hasOwn(edits, id) && edits[id].created === true)
+      } } };
+      if (!demo && (hasOwn(fields, "completedUnits") || hasOwn(fields, "inStock"))) {
+        const changes = await readStoreValue(CART_CHANGES_KEY);
+        if (changes?.stock && hasOwn(changes.stock, id)) {
+          const stock = { ...changes.stock };
+          delete stock[id];
+          values[CART_CHANGES_KEY] = { ...changes, stock };
+        }
+      }
+      await writeStoreValues(values);
+    };
+    return globalThis.navigator?.locks ? navigator.locks.request(key, save) : save();
+  }
+
+  async function updateProductComments(product, update) {
+    activeStoreMode ||= await loadDemoState();
+    const key = activeStoreMode.enabled ? DEMO_COMMENTS_KEY : LIVE_COMMENTS_KEY;
+    const save = async () => {
+      const saved = await readStoreValue(key) || {};
+      const comments = update(hasOwn(saved, product.id) ? saved[product.id] : product.comments);
+      await writeStoreValues({ [key]: { ...saved, [product.id]: comments } });
+      return comments;
+    };
+    return globalThis.navigator?.locks ? navigator.locks.request(key, save) : save();
+  }
+
+  async function loadLiveData() {
     const localArea = getStorageArea("local");
     const syncArea = getStorageArea("sync");
-    const localResult = await readChrome(localArea, [STORE_KEY]);
+    const localResult = await readChrome(localArea, [STORE_KEY, CART_CHANGES_KEY]);
 
-    if (hasOwn(localResult, STORE_KEY)) {
-      return normalizeData(localResult[STORE_KEY]);
+    if (hasOwn(localResult, STORE_KEY) || localResult[CART_CHANGES_KEY]) {
+      const data = localResult[STORE_KEY] ?? readLocal(STORE_KEY) ?? {};
+      const changes = localResult[CART_CHANGES_KEY];
+      return mergeCartChanges(data, changes);
     }
 
     const localFallback = readLocal(STORE_KEY);
@@ -835,25 +977,76 @@
     const legacyData = normalizeData({ products: legacyProducts });
 
     if (legacyData.products.length) {
-      await saveData(legacyData);
+      await writeStoreValues({ [STORE_KEY]: legacyData });
     }
 
     return legacyData;
   }
 
-  async function saveData(data) {
+  async function saveData(data, { replaceComments = false } = {}) {
+    activeStoreMode ||= await loadDemoState();
     const normalizedData = normalizeData(data);
     const localArea = getStorageArea("local");
+    if (activeStoreMode.enabled) {
+      await writeStoreValues({ [DEMO_STORE_KEY]: normalizedData, [DEMO_EDITS_KEY]: null, [DEMO_WISHLIST_KEY]: normalizedData.wishlist, ...(replaceComments ? { [DEMO_COMMENTS_KEY]: null } : {}) });
+      return normalizedData;
+    }
 
-    if (await writeChrome(localArea, { [STORE_KEY]: normalizedData })) {
+    const commentReset = replaceComments ? { [LIVE_COMMENTS_KEY]: null } : {};
+    if (await writeChrome(localArea, { [STORE_KEY]: normalizedData, [CART_CHANGES_KEY]: null, [LIVE_EDITS_KEY]: null, [LIVE_WISHLIST_KEY]: normalizedData.wishlist, ...commentReset })) {
       return normalizedData;
     }
 
     writeLocal(STORE_KEY, normalizedData);
+    writeLocal(LIVE_EDITS_KEY, null);
+    writeLocal(LIVE_WISHLIST_KEY, normalizedData.wishlist);
+    if (replaceComments) writeLocal(LIVE_COMMENTS_KEY, null);
     return normalizedData;
   }
 
-  function watchDataChanges(callback) {
+  async function saveCartData(data, previous) {
+    activeStoreMode ||= await loadDemoState();
+    if (activeStoreMode.enabled) return saveData(data, { replaceComments: true });
+    const area = getStorageArea("local");
+    if (!area) return saveData(data);
+    const result = await readChrome(area, [CART_CHANGES_KEY]);
+    const changes = result[CART_CHANGES_KEY];
+    const stock = Object.assign(Object.create(null), changes?.stock);
+    const priorProducts = new Map(previous.products.map((product) => [product.id, product]));
+    for (const product of data.products) {
+      const prior = priorProducts.get(product.id);
+      if (prior?.completedUnits !== product.completedUnits || prior?.inStock !== product.inStock) {
+        stock[product.id] = { completedUnits: product.completedUnits, inStock: product.inStock };
+      }
+    }
+    const priorOrders = new Set(previous.orders.map((order) => order.id));
+    const orders = data.orders.filter((order) => !priorOrders.has(order.id));
+    const commentUpdates = data.products.filter((product) =>
+      product.comments !== priorProducts.get(product.id)?.comments);
+    const comments = commentUpdates.length ? await readStoreValue(LIVE_COMMENTS_KEY) || {} : null;
+    for (const product of commentUpdates) {
+      const previousIds = new Set(priorProducts.get(product.id)?.comments.map((comment) => comment.id));
+      const added = product.comments.filter((comment) => !previousIds.has(comment.id));
+      const existing = hasOwn(comments, product.id) ? comments[product.id] : priorProducts.get(product.id)?.comments || [];
+      Object.defineProperty(comments, product.id, {
+        value: [...existing, ...added], enumerable: true, configurable: true, writable: true
+      });
+    }
+    await writeChrome(area, {
+      ...(comments ? { [LIVE_COMMENTS_KEY]: comments } : {}),
+      ...(data.wishlist !== previous.wishlist ? { [LIVE_WISHLIST_KEY]: data.wishlist } : {}),
+      [CART_CHANGES_KEY]: {
+        carts: data.carts,
+        activeCartId: data.activeCartId,
+        wishlist: data.wishlist,
+        stock,
+        orders: [...orders, ...(changes?.orders || [])]
+      }
+    });
+    return data;
+  }
+
+  function watchDataChanges(callback, onWishlistChanged) {
     const storageChanges = globalThis.chrome?.storage?.onChanged;
     if (!storageChanges || typeof callback !== "function") return () => {};
 
@@ -878,7 +1071,23 @@
       }
     };
     const onStorageChanged = (changes, areaName) => {
-      if (areaName === "local" && hasOwn(changes || {}, STORE_KEY)) refresh();
+      if (areaName !== "local") return;
+      if (hasOwn(changes, activeStoreMode?.enabled ? DEMO_COMMENTS_KEY : LIVE_COMMENTS_KEY)
+        || hasOwn(changes, activeStoreMode?.enabled ? DEMO_EDITS_KEY : LIVE_EDITS_KEY)) {
+        refresh();
+        return;
+      }
+      if (activeStoreMode?.enabled
+        ? hasOwn(changes, DEMO_STORE_KEY)
+        : hasOwn(changes, STORE_KEY) || hasOwn(changes, CART_CHANGES_KEY)) {
+        refresh();
+        return;
+      }
+      const wishlist = changes[activeStoreMode?.enabled ? DEMO_WISHLIST_KEY : LIVE_WISHLIST_KEY]?.newValue;
+      if (Array.isArray(wishlist)) {
+        if (onWishlistChanged) onWishlistChanged(wishlist);
+        else refresh();
+      }
     };
     const onVisibilityChanged = () => {
       if (refreshPending && document.visibilityState !== "hidden") refresh();
@@ -894,49 +1103,114 @@
 
   async function loadBackupHistory() {
     const localArea = getStorageArea("local");
-    const result = await readChrome(localArea, [BACKUP_HISTORY_KEY]);
-    if (hasOwn(result, BACKUP_HISTORY_KEY)) {
-      return getArray(result[BACKUP_HISTORY_KEY]);
-    }
+    const result = await readChrome(localArea, [BACKUP_HISTORY_KEY, BACKUP_FILE_HISTORY_KEY]);
+    const snapshots = (hasOwn(result, BACKUP_HISTORY_KEY)
+      ? getArray(result[BACKUP_HISTORY_KEY])
+      : getArray(readLocal(BACKUP_HISTORY_KEY))).slice(0, 5);
+    const downloadedFiles = (hasOwn(result, BACKUP_FILE_HISTORY_KEY)
+      ? getArray(result[BACKUP_FILE_HISTORY_KEY])
+      : getArray(readLocal(BACKUP_FILE_HISTORY_KEY))).slice(0, 10);
 
-    return getArray(readLocal(BACKUP_HISTORY_KEY));
+    return [...snapshots, ...downloadedFiles]
+      .sort((a, b) => (Number(b?.createdAt) || 0) - (Number(a?.createdAt) || 0));
   }
 
   async function saveBackupHistory(history) {
-    const nextHistory = getArray(history);
+    // Backup entries contain a complete copy of the user's data (including
+    // embedded images). Keeping this bounded prevents repeated exports from
+    // consuming enough browser memory/storage to make Chromium forks unstable.
+    const allHistory = getArray(history);
+    const nextHistory = allHistory.filter((entry) => !entry?.downloadedFileOnly).slice(0, 5);
     const localArea = getStorageArea("local");
 
     if (await writeChrome(localArea, { [BACKUP_HISTORY_KEY]: nextHistory })) {
-      return nextHistory;
+      return allHistory;
     }
 
     writeLocal(BACKUP_HISTORY_KEY, nextHistory);
+    return allHistory;
+  }
+
+  async function saveBackupFileHistory(history) {
+    const nextHistory = getArray(history)
+      .filter((entry) => entry?.downloadedFileOnly)
+      .slice(0, 10);
+    const localArea = getStorageArea("local");
+
+    if (await writeChrome(localArea, { [BACKUP_FILE_HISTORY_KEY]: nextHistory })) {
+      return nextHistory;
+    }
+
+    writeLocal(BACKUP_FILE_HISTORY_KEY, nextHistory);
     return nextHistory;
   }
 
-  async function loadDemoState() {
+  async function readStoreValue(key) {
     const localArea = getStorageArea("local");
-    const result = await readChrome(localArea, [DEMO_STATE_KEY]);
-    const value = hasOwn(result, DEMO_STATE_KEY) ? result[DEMO_STATE_KEY] : readLocal(DEMO_STATE_KEY);
-    return {
-      enabled: value?.enabled === true,
-      version: Math.max(0, Number(value?.version) || 0),
-      originalData: value?.originalData ? normalizeData(value.originalData) : null
-    };
+    const result = await readChrome(localArea, [key]);
+    return hasOwn(result, key) ? result[key] : readLocal(key);
   }
 
-  async function saveDemoState(value) {
-    const nextValue = {
-      enabled: value?.enabled === true,
-      version: Math.max(0, Number(value?.version) || 0),
-      originalData: value?.originalData || null
+  async function writeStoreValues(values) {
+    if (await writeChrome(getStorageArea("local"), values)) return;
+    for (const [key, value] of Object.entries(values)) writeLocal(key, value);
+  }
+
+  async function loadDemoState() {
+    const existingMode = await readStoreValue(STORE_MODE_KEY);
+    if (existingMode) return existingMode;
+
+    const migrate = async () => {
+      const mode = await readStoreValue(STORE_MODE_KEY);
+      if (mode) return mode;
+      const legacy = await readStoreValue(DEMO_STATE_KEY);
+      const next = { enabled: legacy?.enabled === true, version: legacy?.version || 0 };
+      if (!next.enabled) {
+        await writeStoreValues({ [STORE_MODE_KEY]: next });
+        return next;
+      }
+      if (!legacy.originalData) throw new Error("The previous live store snapshot is missing.");
+      // Keep the legacy snapshot as a recovery copy. Commit the new routing
+      // together with the migrated stores in extension storage.
+      const demo = await readStoreValue(STORE_KEY);
+      const changes = await readStoreValue(CART_CHANGES_KEY);
+      await writeStoreValues({
+        [DEMO_STORE_KEY]: mergeCartChanges(demo || {}, changes),
+        [STORE_KEY]: legacy.originalData,
+        [CART_CHANGES_KEY]: null,
+        [STORE_MODE_KEY]: next
+      });
+      return next;
     };
-    const localArea = getStorageArea("local");
-    if (await writeChrome(localArea, { [DEMO_STATE_KEY]: nextValue })) {
-      return nextValue;
+    return globalThis.navigator?.locks
+      ? navigator.locks.request(STORE_MODE_KEY, migrate)
+      : migrate();
+  }
+
+  async function switchDemoStore(enabled, version, createDemoData) {
+    const mode = await loadDemoState();
+    const next = { enabled, version: mode.version };
+    const values = {};
+    let data;
+    if (enabled) {
+      const savedDemo = await readStoreValue(DEMO_STORE_KEY);
+      if (savedDemo && mode.version >= version) {
+        data = await loadStoreWithComments(true, savedDemo);
+      } else {
+        data = normalizeData(createDemoData());
+        values[DEMO_STORE_KEY] = data;
+        values[DEMO_COMMENTS_KEY] = null;
+        values[DEMO_EDITS_KEY] = null;
+        values[DEMO_WISHLIST_KEY] = null;
+        next.version = version;
+      }
+    } else {
+      data = await loadStoreWithComments(false);
     }
-    writeLocal(DEMO_STATE_KEY, nextValue);
-    return nextValue;
+    values[STORE_MODE_KEY] = next;
+    await writeStoreValues(values);
+    activeStoreMode = next;
+    return data;
   }
 
   async function loadBundledIconCollections() {
@@ -1251,6 +1525,7 @@
   }
 
   function installPageLoadingSkeleton() {
+    if (document.getElementById("product-data-skeleton")) return;
     if (document.getElementById("page-loading-skeleton")) {
       return;
     }
@@ -1274,8 +1549,32 @@
       window.setTimeout(() => skeleton.remove(), 260);
     };
 
-    window.addEventListener("load", () => window.setTimeout(dismiss, 650), { once: true });
+    window.addEventListener("load", dismiss, { once: true });
     window.setTimeout(dismiss, 5000);
+  }
+
+  function setProductOpeningPreview(product) {
+    try {
+      sessionStorage.setItem("todoListCart.openingProduct", JSON.stringify({
+        id: product.id,
+        title: product.title,
+        description: product.description?.slice(0, 300),
+        expiresAt: Date.now() + 15000
+      }));
+    } catch {
+      // Navigation works even when session storage is unavailable.
+    }
+  }
+
+  function takeProductOpeningPreview(id) {
+    try {
+      const key = "todoListCart.openingProduct";
+      const preview = JSON.parse(sessionStorage.getItem(key));
+      sessionStorage.removeItem(key);
+      return preview?.id === id && preview.expiresAt > Date.now() ? preview : null;
+    } catch {
+      return null;
+    }
   }
 
   installPageLoadingSkeleton();
@@ -1314,6 +1613,7 @@
     createCategory,
     createId,
     createOrder,
+    applyCheckoutStock,
     createProduct,
     createVendor,
     fileToDataUrl,
@@ -1352,8 +1652,16 @@
     renderCategory,
     renderHeaderCommentBadges,
     saveBackupHistory,
+    saveCartData,
+    saveBackupFileHistory,
     saveData,
-    saveDemoState,
-    watchDataChanges
+    saveProductEdit,
+    saveProductCopy,
+    saveWishlistItem,
+    switchDemoStore,
+    updateProductComments,
+    watchDataChanges,
+    setProductOpeningPreview,
+    takeProductOpeningPreview
   };
 })();
